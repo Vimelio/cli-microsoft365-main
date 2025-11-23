@@ -38,6 +38,127 @@ npm i -g @pnp/cli-microsoft365-mcp-server@latest
 The MCP server will not do any authentication for you. You will need to first authenticate using CLI for Microsoft 365 using [m365 login](../cmd/login) command. Once you are authenticated, the MCP server will use the same authentication context.
 :::
 
+## Containerize the MCP server with Docker
+
+The MCP server runs well in a lightweight Docker image. The following example uses `node:20-alpine`, configures the CLI defaults recommended above, and starts the MCP server via `npx` so the image stays small.
+
+Create a `Dockerfile` with the following contents:
+
+```dockerfile title="Dockerfile"
+FROM node:20-alpine
+
+# Create a non-root user for better container hygiene
+RUN addgroup -S mcp && adduser -S mcp -G mcp
+USER mcp
+
+# Install CLI for Microsoft 365 and the MCP server entrypoint
+RUN npm i -g @pnp/cli-microsoft365@latest \
+  && m365 cli config set --key prompt --value false \
+  && m365 cli config set --key output --value text \
+  && m365 cli config set --key helpMode --value full
+
+# Persist config and token cache across restarts
+VOLUME ["/home/mcp/.config", "/home/mcp/.m365"]
+
+# Start the MCP server using npx (pulls the latest release at runtime)
+CMD ["npx", "-y", "@pnp/cli-microsoft365-mcp-server@latest"]
+```
+
+Build and run the container:
+
+```sh
+docker build -t cli-m365-mcp .
+docker run --rm -it \
+  -v cli-m365-mcp-config:/home/mcp/.config \
+  -v cli-m365-mcp-cache:/home/mcp/.m365 \
+  cli-m365-mcp
+```
+
+### Deploy to Azure Web App for Containers (Linux)
+
+You can host the Docker image on Azure Web App for Containers. The steps below use Azure Container Registry (ACR) and Azure CLI:
+
+1. **Build and push the image** to a registry. The example uses ACR and builds directly from the local Dockerfile.
+
+    ```sh
+    # Variables
+    RESOURCE_GROUP=mcp-rg
+    LOCATION=westeurope
+    ACR_NAME=mcpregistry$RANDOM
+    IMAGE_NAME=cli-m365-mcp:latest
+
+    # Create resource group and registry
+    az group create --name $RESOURCE_GROUP --location $LOCATION
+    az acr create --name $ACR_NAME --resource-group $RESOURCE_GROUP --sku Basic
+
+    # Build and push the image to ACR
+    az acr build --registry $ACR_NAME --image $IMAGE_NAME .
+    ```
+
+    If you use Docker Hub or another registry, build with `docker build` and `docker push` instead, then reference that image in step 2.
+
+2. **Create an App Service plan and Web App for Containers** that points to the image. Enable the `/home` mount to persist the CLI cache/configuration and set the port that your TCP/WebSocket bridge exposes (if applicable).
+
+    ```sh
+    APP_PLAN=mcp-asp
+    WEBAPP_NAME=mcp-webapp-$RANDOM
+
+    # Create Linux plan and web app pointing to the ACR image
+    az appservice plan create --name $APP_PLAN --resource-group $RESOURCE_GROUP --is-linux --sku B1
+    az webapp create \
+      --name $WEBAPP_NAME \
+      --resource-group $RESOURCE_GROUP \
+      --plan $APP_PLAN \
+      --deployment-container-image-name ${ACR_NAME}.azurecr.io/${IMAGE_NAME}
+
+    # Allow the web app to pull from ACR
+    az webapp config container set \
+      --name $WEBAPP_NAME \
+      --resource-group $RESOURCE_GROUP \
+      --docker-registry-server-url https://${ACR_NAME}.azurecr.io
+
+    # Persist /home for CLI config/token cache and set optional listening port
+    az webapp config appsettings set \
+      --name $WEBAPP_NAME \
+      --resource-group $RESOURCE_GROUP \
+      --settings WEBSITES_ENABLE_APP_SERVICE_STORAGE=true WEBSITES_PORT=3000
+    ```
+
+3. **Configure authentication for CLI for Microsoft 365**. In Azure, prefer a managed identity and sign in at startup:
+
+    ```sh
+    # Assign a system-assigned managed identity to the web app
+    az webapp identity assign --name $WEBAPP_NAME --resource-group $RESOURCE_GROUP
+
+    # Add a startup command that signs in with the managed identity before launching the MCP server
+    az webapp config set \
+      --name $WEBAPP_NAME \
+      --resource-group $RESOURCE_GROUP \
+      --startup-file "m365 login --identity && npx -y @pnp/cli-microsoft365-mcp-server@latest"
+    ```
+
+    Alternatively, store app registration credentials as app settings (e.g., `M365_APP_ID`, `M365_TENANT_ID`, `M365_CERT_BASE64`) and run `m365 login --authType certificate ...` in the startup command.
+
+4. **Secure access**. If you expose a TCP/WebSocket bridge for the MCP server, restrict inbound traffic using App Service access restrictions, Azure Front Door, or a private endpoint. The CLI token cache is single-tenant; avoid running multiple instances unless you implement a shared cache.
+
+### Authenticate inside the container
+
+The MCP server uses the authentication context of the CLI for Microsoft 365 inside the container. After the container starts, open an interactive shell (for example, `docker exec -it <container_id> sh`) and sign in once using your preferred non-interactive option, such as a managed identity or app registration:
+
+```sh
+# Managed identity (when running in Azure services that provide MSI)
+m365 login --identity
+
+# or certificate-based service principal
+m365 login --authType certificate --appId <APP_ID> --tenant <TENANT_ID> --certificateBase64Encoded <CERT_BASE64> --certificatePassword <CERT_PASSWORD>
+```
+
+The mounted volumes keep the token cache and CLI settings so you do not need to re-authenticate every time the container restarts.
+
+### Expose the MCP server to other hosts
+
+The MCP server uses `stdio` transport by default. If your AI assistant requires a TCP/WebSocket endpoint, you can wrap the process with a simple bridge (for example, `socat` or a minimal Node.js shim) that listens on a port and proxies traffic to the MCP server’s stdin/stdout. Configure the container port with `-p` when running (or `EXPOSE` in the Dockerfile) and secure access with network rules, API keys, or mTLS as appropriate for your environment.
+
 ## Add MCP to VS Code
 
 This MCP server works with any MCP client you prefer. To achieve that, refer to the instructions of your preferred MCP host. Here's how to do it in VS Code.
